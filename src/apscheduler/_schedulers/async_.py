@@ -1154,19 +1154,41 @@ class AsyncScheduler:
                         self.identity, self.lease_duration, limit
                     )
                     for job in jobs:
-                        task = await self.data_store.get_task(job.task_id)
-                        func = self._get_task_callable(task)
+                        try:
+                            task = await self.data_store.get_task(job.task_id)
+                            func = self._get_task_callable(task)
+                        except Exception as exc:
+                            self.logger.exception(
+                                "Error preparing job %s for execution", job.id
+                            )
+                            result = JobResult.from_job(
+                                job, JobOutcome.error, exception=exc
+                            )
+                            await self.data_store.release_job(
+                                self.identity, job, result
+                            )
+                            continue
+
                         self._running_jobs.add(job)
-                        task_group.start_soon(
-                            self._run_job,
-                            job,
-                            func,
-                            job.executor,
-                            name=(
-                                f"Scheduler {self.identity!r} job {job.id} "
-                                f"({job.executor!r})"
-                            ),
-                        )
+                        try:
+                            task_group.start_soon(
+                                self._run_job,
+                                job,
+                                func,
+                                job.executor,
+                                name=(
+                                    f"Scheduler {self.identity!r} job {job.id} "
+                                    f"({job.executor!r})"
+                                ),
+                            )
+                        except BaseException:
+                            self._running_jobs.discard(job)
+                            with CancelScope(shield=True):
+                                result = JobResult.from_job(job, JobOutcome.cancelled)
+                                await self.data_store.release_job(
+                                    self.identity, job, result
+                                )
+                            raise
 
                 await wakeup_event.wait()
                 wakeup_event = anyio.Event()
@@ -1184,7 +1206,12 @@ class AsyncScheduler:
 
             try:
                 job_executor = self.job_executors[executor]
-            except KeyError:
+            except KeyError as exc:
+                self.logger.error(
+                    "Job %s references nonexistent job executor %r", job.id, executor
+                )
+                result = JobResult.from_job(job, JobOutcome.error, exception=exc)
+                await self.data_store.release_job(self.identity, job, result)
                 return
 
             token = current_job.set(job)

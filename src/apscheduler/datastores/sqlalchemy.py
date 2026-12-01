@@ -34,6 +34,7 @@ from sqlalchemy import (
     bindparam,
     create_engine,
     false,
+    func,
     or_,
     select,
 )
@@ -131,6 +132,9 @@ class _JobDiscard:
     scheduled_fire_time: datetime | None
     result_expires_at: datetime
     exception: Exception | None = None
+    # Whether the job was already counted in its task's running job count before this
+    # acquisition attempt (i.e. its previous lease had expired)
+    previously_acquired: bool = False
 
 
 @attrs.define(eq=False, repr=False)
@@ -904,26 +908,45 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         .limit(limit)
                     )
 
-                    result = await self._execute(conn, query)
+                    result = list(await self._execute(conn, query))
                     if not result:
                         return []
+
+                    # Reconcile the running job counts against the jobs that are
+                    # actually in the acquired state. This repairs any drift caused
+                    # by a worker that crashed while holding a job lease.
+                    task_ids = {row.task_id for row in result}
+                    running_job_counts = {task_id: 0 for task_id in task_ids}
+                    count_query = (
+                        select(self._t_jobs.c.task_id, func.count())
+                        .where(
+                            self._t_jobs.c.task_id.in_(task_ids),
+                            self._t_jobs.c.acquired_by.isnot(None),
+                        )
+                        .group_by(self._t_jobs.c.task_id)
+                    )
+                    for task_id, count in await self._execute(conn, count_query):
+                        running_job_counts[task_id] = count
 
                     acquired_jobs: list[Job] = []
                     discarded_jobs: list[_JobDiscard] = []
                     task_job_slots_left: dict[str, float] = defaultdict(
                         lambda: float("inf")
                     )
-                    running_job_count_increments: dict[str, int] = defaultdict(
-                        lambda: 0
-                    )
                     for row in result:
                         job_dict = row._asdict()
                         task_max_running_jobs = job_dict.pop("max_running_jobs")
-                        task_running_jobs = job_dict.pop("running_jobs")
+                        job_dict.pop("running_jobs")
+                        task_running_jobs = running_job_counts[row.task_id]
                         if task_max_running_jobs is not None:
                             task_job_slots_left.setdefault(
                                 row.task_id, task_max_running_jobs - task_running_jobs
                             )
+
+                        # If the job was acquired before (by a worker whose lease
+                        # expired), its task's running job count already includes it,
+                        # so re-acquiring it must not consume another slot.
+                        previously_acquired = job_dict["acquired_by"] is not None
 
                         # Deserialize the job
                         try:
@@ -940,6 +963,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                     scheduled_fire_time=row.scheduled_fire_time,
                                     result_expires_at=now + row.result_expiration_time,
                                     exception=exc,
+                                    previously_acquired=previously_acquired,
                                 )
                             )
                             continue
@@ -954,12 +978,17 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                     schedule_id=row.schedule_id,
                                     scheduled_fire_time=row.scheduled_fire_time,
                                     result_expires_at=now + row.result_expiration_time,
+                                    previously_acquired=previously_acquired,
                                 )
                             )
                             continue
 
-                        # Skip the job if no more slots are available
-                        if not task_job_slots_left[job.task_id]:
+                        # Skip the job if no more slots are available (a previously
+                        # acquired job already occupies one of them)
+                        if (
+                            not previously_acquired
+                            and not task_job_slots_left[job.task_id]
+                        ):
                             self._logger.debug(
                                 "Skipping job %s because task %r has the maximum "
                                 "number of %d jobs already running",
@@ -969,8 +998,9 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             )
                             continue
 
-                        task_job_slots_left[job.task_id] -= 1
-                        running_job_count_increments[job.task_id] += 1
+                        if not previously_acquired:
+                            task_job_slots_left[job.task_id] -= 1
+
                         job.acquired_by = scheduler_id
                         job.acquired_until = acquired_until
                         acquired_jobs.append(job)
@@ -990,22 +1020,6 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         )
                         await self._execute(conn, update)
 
-                        # Increment the running job counters on each task
-                        p_id: BindParameter = bindparam("p_id")
-                        p_increment: BindParameter = bindparam("p_increment")
-                        params = [
-                            {"p_id": task_id, "p_increment": increment}
-                            for task_id, increment in running_job_count_increments.items()
-                        ]
-                        update = (
-                            self._t_tasks.update()
-                            .values(
-                                running_jobs=self._t_tasks.c.running_jobs + p_increment
-                            )
-                            .where(self._t_tasks.c.id == p_id)
-                        )
-                        await self._execute(conn, update, params)
-
                     # Discard the jobs that could not start
                     for discard in discarded_jobs:
                         result = JobResult(
@@ -1023,9 +1037,35 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 discard.task_id,
                                 discard.schedule_id,
                                 discard.scheduled_fire_time,
-                                decrement_running_job_count=False,
+                                decrement_running_job_count=discard.previously_acquired,
                             )
                         )
+
+                    # Update the reconciled running job counts on each task
+                    running_job_counts = {task_id: 0 for task_id in task_ids}
+                    count_query = (
+                        select(self._t_jobs.c.task_id, func.count())
+                        .where(
+                            self._t_jobs.c.task_id.in_(task_ids),
+                            self._t_jobs.c.acquired_by.isnot(None),
+                        )
+                        .group_by(self._t_jobs.c.task_id)
+                    )
+                    for task_id, count in await self._execute(conn, count_query):
+                        running_job_counts[task_id] = count
+
+                    p_id: BindParameter = bindparam("p_id")
+                    p_count: BindParameter = bindparam("p_count")
+                    params = [
+                        {"p_id": task_id, "p_count": count}
+                        for task_id, count in running_job_counts.items()
+                    ]
+                    update = (
+                        self._t_tasks.update()
+                        .values(running_jobs=p_count)
+                        .where(self._t_tasks.c.id == p_id)
+                    )
+                    await self._execute(conn, update, params)
 
         # Publish the appropriate events
         for event in events:
