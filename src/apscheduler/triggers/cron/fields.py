@@ -55,7 +55,7 @@ SEPARATOR = re.compile(" *, *")
 
 
 class BaseField:
-    __slots__ = "expressions", "name"
+    __slots__ = "expressions", "name", "is_default"
 
     real: ClassVar[bool] = True
     compilers: ClassVar[Any] = (AllExpression, RangeExpression)
@@ -65,11 +65,24 @@ class BaseField:
         if extra_compilers:
             cls.compilers += extra_compilers
 
-    def __init__(self, name: str, exprs: int | str):
+    def __init__(self, name: str, exprs: int | str, is_default: bool = False):
         self.name = name
+        self.is_default = is_default
         self.expressions: list = []
         for expr in SEPARATOR.split(str(exprs).strip()):
             self.append_expression(expr)
+
+    @property
+    def is_wildcard(self) -> bool:
+        return (
+            len(self.expressions) == 1
+            and type(self.expressions[0]) is AllExpression
+            and self.expressions[0].step is None
+        )
+
+    @property
+    def is_restricted(self) -> bool:
+        return not self.is_default and not self.is_wildcard
 
     def get_min(self, dateval: datetime) -> int:
         return MIN_VALUES[self.name]
@@ -88,6 +101,9 @@ class BaseField:
                 smallest = value
 
         return smallest
+
+    def matches_date(self, dateval: datetime) -> bool:
+        return self.get_next_value(dateval) == self.get_value(dateval)
 
     def append_expression(self, expr: str) -> None:
         for compiler in self.compilers:

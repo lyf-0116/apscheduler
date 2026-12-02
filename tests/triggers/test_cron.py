@@ -167,7 +167,7 @@ def test_cron_trigger_4(timezone, serializer):
 
 
 @pytest.mark.parametrize("expr", ["3-5", "wed-fri"], ids=["numeric", "text"])
-def test_weekday_overlap(timezone, serializer, expr):
+def test_weekday_or(timezone, serializer, expr):
     start_time = datetime(2009, 1, 1, tzinfo=timezone)
     trigger = CronTrigger(
         year=2009,
@@ -180,7 +180,17 @@ def test_weekday_overlap(timezone, serializer, expr):
     if serializer:
         trigger = serializer.deserialize(serializer.serialize(trigger))
 
-    assert trigger.next() == datetime(2009, 1, 7, tzinfo=timezone)
+    expected = [
+        datetime(2009, 1, 1, tzinfo=timezone),
+        datetime(2009, 1, 2, tzinfo=timezone),
+        datetime(2009, 1, 6, tzinfo=timezone),
+        datetime(2009, 1, 7, tzinfo=timezone),
+        datetime(2009, 1, 8, tzinfo=timezone),
+        datetime(2009, 1, 9, tzinfo=timezone),
+        datetime(2009, 1, 10, tzinfo=timezone),
+        datetime(2009, 1, 14, tzinfo=timezone),
+    ]
+    assert [trigger.next() for _ in expected] == expected
     assert repr(trigger) == (
         "CronTrigger(year='2009', month='1', day='6-10', week='*', "
         "day_of_week='wed-fri', hour='0', minute='0', second='0', "
@@ -260,7 +270,7 @@ def test_month_rollover(timezone, serializer):
 
 
 @pytest.mark.parametrize("weekday", ["1,0", "mon,sun"], ids=["numeric", "text"])
-def test_weekday_nomatch(timezone, serializer, weekday):
+def test_weekday_or_with_day_of_month(timezone, serializer, weekday):
     start_time = datetime(2009, 1, 1, tzinfo=timezone)
     trigger = CronTrigger(
         year=2009,
@@ -273,7 +283,18 @@ def test_weekday_nomatch(timezone, serializer, weekday):
     if serializer:
         trigger = serializer.deserialize(serializer.serialize(trigger))
 
-    assert trigger.next() is None
+    expected = [
+        datetime(2009, 1, 4, tzinfo=timezone),
+        datetime(2009, 1, 5, tzinfo=timezone),
+        datetime(2009, 1, 6, tzinfo=timezone),
+        datetime(2009, 1, 7, tzinfo=timezone),
+        datetime(2009, 1, 8, tzinfo=timezone),
+        datetime(2009, 1, 9, tzinfo=timezone),
+        datetime(2009, 1, 10, tzinfo=timezone),
+        datetime(2009, 1, 11, tzinfo=timezone),
+        datetime(2009, 1, 12, tzinfo=timezone),
+    ]
+    assert [trigger.next() for _ in expected] == expected
     assert repr(trigger) == (
         "CronTrigger(year='2009', month='1', day='6-10', week='*', "
         "day_of_week='mon,sun', hour='0', minute='0', second='0', "
@@ -554,6 +575,88 @@ def test_from_crontab_start_end_time(timezone: ZoneInfo) -> None:
     )
     assert trigger.start_time == start_time
     assert trigger.end_time == end_time
+
+
+def test_from_crontab_day_of_month_or_day_of_week(timezone, serializer):
+    trigger = CronTrigger.from_crontab(
+        "0 0 1 * mon",
+        start_time=datetime(2024, 1, 1, tzinfo=timezone),
+        timezone=timezone,
+    )
+    if serializer:
+        trigger = serializer.deserialize(serializer.serialize(trigger))
+
+    expected = [
+        datetime(2024, 1, 1, tzinfo=timezone),
+        datetime(2024, 1, 8, tzinfo=timezone),
+        datetime(2024, 1, 15, tzinfo=timezone),
+        datetime(2024, 1, 22, tzinfo=timezone),
+        datetime(2024, 1, 29, tzinfo=timezone),
+        datetime(2024, 2, 1, tzinfo=timezone),
+        datetime(2024, 2, 5, tzinfo=timezone),
+        datetime(2024, 2, 12, tzinfo=timezone),
+    ]
+    assert [trigger.next() for _ in expected] == expected
+
+
+def test_from_crontab_day_of_month_or_day_of_week_with_hour_range(
+    timezone, serializer
+):
+    trigger = CronTrigger.from_crontab(
+        "0 8-9 1 * mon",
+        start_time=datetime(2024, 1, 1, tzinfo=timezone),
+        timezone=timezone,
+    )
+    if serializer:
+        trigger = serializer.deserialize(serializer.serialize(trigger))
+
+    expected = [
+        datetime(2024, 1, 1, 8, tzinfo=timezone),
+        datetime(2024, 1, 1, 9, tzinfo=timezone),
+        datetime(2024, 1, 8, 8, tzinfo=timezone),
+        datetime(2024, 1, 8, 9, tzinfo=timezone),
+        datetime(2024, 1, 15, 8, tzinfo=timezone),
+        datetime(2024, 1, 15, 9, tzinfo=timezone),
+    ]
+    assert [trigger.next() for _ in expected] == expected
+
+
+def test_from_crontab_wildcard_is_not_part_of_the_or_group(timezone, serializer):
+    start_time = datetime(2024, 1, 1, tzinfo=timezone)
+    month_trigger = CronTrigger.from_crontab(
+        "0 0 1 * *", start_time=start_time, timezone=timezone
+    )
+    weekday_trigger = CronTrigger.from_crontab(
+        "0 0 * * mon", start_time=start_time, timezone=timezone
+    )
+    if serializer:
+        month_trigger = serializer.deserialize(serializer.serialize(month_trigger))
+        weekday_trigger = serializer.deserialize(
+            serializer.serialize(weekday_trigger)
+        )
+
+    assert month_trigger.next() == datetime(2024, 1, 1, tzinfo=timezone)
+    assert month_trigger.next() == datetime(2024, 2, 1, tzinfo=timezone)
+    assert weekday_trigger.next() == datetime(2024, 1, 1, tzinfo=timezone)
+    assert weekday_trigger.next() == datetime(2024, 1, 8, tzinfo=timezone)
+
+
+def test_v1_state_keeps_day_and_weekday_intersection(timezone) -> None:
+    trigger = CronTrigger(
+        year=2009,
+        month=1,
+        day="6-10",
+        day_of_week="mon,sun",
+        start_time=datetime(2009, 1, 1, tzinfo=timezone),
+        timezone=timezone,
+    )
+    state = trigger.__getstate__()
+    state["version"] = 1
+    state.pop("defaults")
+
+    trigger = CronTrigger.__new__(CronTrigger)
+    trigger.__setstate__(state)
+    assert trigger.next() is None
 
 
 def test_aware_start_time_timezone_conversion() -> None:

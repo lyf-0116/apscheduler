@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from calendar import monthrange
 from collections.abc import Sequence
-from datetime import datetime, tzinfo
+from datetime import date, datetime, tzinfo
 from typing import Any, ClassVar
 
 import attrs
@@ -43,6 +44,9 @@ class CronTrigger(Trigger):
         (defaults to the local timezone)
 
     .. note:: The first weekday is always **monday**.
+    .. note:: If both ``day`` and ``day_of_week`` are restricted (neither is ``*``),
+        the trigger fires when either of them matches, as in standard crontab
+        expressions.
     """
 
     FIELDS_MAP: ClassVar[list[tuple[str, type[BaseField]]]] = [
@@ -98,8 +102,20 @@ class CronTrigger(Trigger):
             ]
         )
 
-    def _set_fields(self, values: Sequence[int | str | None]) -> None:
+    def _set_fields(
+        self,
+        values: Sequence[int | str | None],
+        defaults: Sequence[bool] | None = None,
+    ) -> None:
         self._fields = []
+        if defaults is not None:
+            for (field_name, field_class), exprs, is_default in zip(
+                self.FIELDS_MAP, values, defaults, strict=True
+            ):
+                self._fields.append(field_class(field_name, exprs, is_default))
+
+            return
+
         assigned_values = {
             field_name: value
             for (field_name, _), value in zip(self.FIELDS_MAP, values, strict=True)
@@ -107,11 +123,48 @@ class CronTrigger(Trigger):
         }
         for field_name, field_class in self.FIELDS_MAP:
             exprs = assigned_values.pop(field_name, None)
-            if exprs is None:
+            is_default = exprs is None
+            if is_default:
                 exprs = "*" if assigned_values else DEFAULT_VALUES[field_name]
 
-            field = field_class(field_name, exprs)
+            field = field_class(field_name, exprs, is_default)
             self._fields.append(field)
+
+    def _date_matches(self, dateval: datetime) -> bool:
+        day_field = self._fields[2]
+        week_field = self._fields[3]
+        day_of_week_field = self._fields[4]
+        if not week_field.matches_date(dateval):
+            return False
+
+        day_matches = day_field.matches_date(dateval)
+        day_of_week_matches = day_of_week_field.matches_date(dateval)
+        if day_field.is_restricted and day_of_week_field.is_restricted:
+            return day_matches or day_of_week_matches
+
+        return day_matches and day_of_week_matches
+
+    def _next_matching_date(self, start_date: date) -> date | None:
+        last_day = monthrange(start_date.year, start_date.month)[1]
+        for day in range(start_date.day, last_day + 1):
+            dateval = datetime(start_date.year, start_date.month, day)
+            if self._date_matches(dateval):
+                return dateval.date()
+
+        return None
+
+    def _advance_day_group(self, dateval: datetime) -> tuple[datetime, int]:
+        matching_date = self._next_matching_date(dateval.date())
+        if matching_date is None:
+            return self._increment_field_value(dateval, 1)
+        if matching_date == dateval.date():
+            return dateval, 5
+
+        next_time = self._set_field_value(dateval, 2, matching_date.day)
+        if time_exists(next_time):
+            return next_time, 5
+
+        return self._increment_field_value(next_time, 2)
 
     @classmethod
     def from_crontab(
@@ -235,6 +288,12 @@ class CronTrigger(Trigger):
 
         fieldnum = 0
         while 0 <= fieldnum < len(self._fields):
+            if fieldnum == 2:
+                next_time, fieldnum = self._advance_day_group(next_time)
+                if self.end_time and next_time > self.end_time:
+                    return None
+                continue
+
             field = self._fields[fieldnum]
             curr_value = field.get_value(next_time)
             next_value = field.get_next_value(next_time)
@@ -275,21 +334,27 @@ class CronTrigger(Trigger):
 
     def __getstate__(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "timezone": self.timezone,
             "fields": [str(f) for f in self._fields],
+            "defaults": [f.is_default for f in self._fields],
             "start_time": self.start_time,
             "end_time": self.end_time,
             "last_fire_time": self._last_fire_time,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        require_state_version(self, state, 1)
+        require_state_version(self, state, 2)
         self.timezone = state["timezone"]
         self.start_time = state["start_time"]
         self.end_time = state["end_time"]
         self._last_fire_time = state["last_fire_time"]
-        self._set_fields(state["fields"])
+        if state["version"] < 2:
+            defaults = [True] * len(state["fields"])
+        else:
+            defaults = state["defaults"]
+
+        self._set_fields(state["fields"], defaults)
 
     def __repr__(self) -> str:
         fields = [f"{field.name}={str(field)!r}" for field in self._fields]

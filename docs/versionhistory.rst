@@ -51,6 +51,8 @@ APScheduler, see the :doc:`migration section <migration>`.
   scheduler wake up past a deadline that had already passed and process schedules in a
   tight loop
   (`#1158 <https://github.com/agronholm/apscheduler/pull/1158>`_; PR by @feiiiiii5)
+- Changed ``CronTrigger`` to treat the ``day`` and ``day_of_week`` fields as
+  alternatives (OR) when both are restricted, matching standard crontab semantics
 
 **4.0.0a6**
 
